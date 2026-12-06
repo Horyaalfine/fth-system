@@ -706,6 +706,67 @@ CREATE INDEX IF NOT EXISTS idx_sas_student  ON student_agreed_slots(student_id);
 CREATE INDEX IF NOT EXISTS idx_sas_schedule ON student_agreed_slots(branch_schedule_id);
 ALTER TABLE branches ADD COLUMN IF NOT EXISTS website TEXT;
 ALTER TABLE student_agreed_slots ADD COLUMN IF NOT EXISTS subject TEXT;
+
+-- ── LEADS (enquiry/booking layer) ──
+CREATE TABLE IF NOT EXISTS leads (
+    id               SERIAL PRIMARY KEY,
+    branch_id        INT REFERENCES branches(id) ON DELETE SET NULL,
+    name             TEXT NOT NULL,
+    phone            TEXT,
+    email            TEXT,
+    source           TEXT,
+    subject_interest TEXT,
+    status           TEXT NOT NULL DEFAULT 'new'
+                     CHECK (status IN ('new','contacted','trial_booked','trial_attended','enrolled','lost')),
+    owner_user_id    INT REFERENCES users(id) ON DELETE SET NULL,
+    consent_sms      BOOLEAN NOT NULL DEFAULT FALSE,
+    consent_email    BOOLEAN NOT NULL DEFAULT FALSE,
+    converted_student_id INT REFERENCES students(id) ON DELETE SET NULL,
+    created_at       TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_leads_branch ON leads(branch_id);
+CREATE INDEX IF NOT EXISTS idx_leads_status ON leads(status);
+CREATE INDEX IF NOT EXISTS idx_leads_created ON leads(created_at DESC);
+
+-- ── LEAD ACTIVITY (timeline) ──
+CREATE TABLE IF NOT EXISTS lead_activity (
+    id         SERIAL PRIMARY KEY,
+    lead_id    INT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    type       TEXT NOT NULL CHECK (type IN ('call','sms','email','note','system')),
+    body       TEXT,
+    created_by INT REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_lead_activity_lead ON lead_activity(lead_id);
+
+-- ── TRIAL BOOKINGS ──
+CREATE TABLE IF NOT EXISTS trial_bookings (
+    id            SERIAL PRIMARY KEY,
+    lead_id       INT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+    branch_id     INT NOT NULL REFERENCES branches(id) ON DELETE CASCADE,
+    staff_id      INT REFERENCES staff(id) ON DELETE SET NULL,
+    subject       TEXT,
+    slot_datetime TIMESTAMP NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'booked'
+                  CHECK (status IN ('booked','confirmed','attended','no_show','cancelled')),
+    confirm_token TEXT UNIQUE,
+    reminder_24h_sent_at TIMESTAMP,
+    reminder_2h_sent_at  TIMESTAMP,
+    created_at    TIMESTAMP DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_trial_bookings_lead ON trial_bookings(lead_id);
+CREATE INDEX IF NOT EXISTS idx_trial_bookings_branch ON trial_bookings(branch_id);
+CREATE INDEX IF NOT EXISTS idx_trial_bookings_slot ON trial_bookings(slot_datetime);
+CREATE INDEX IF NOT EXISTS idx_trial_bookings_status ON trial_bookings(status);
+
+-- ── MESSAGE TEMPLATES (editable sequence wording) ──
+CREATE TABLE IF NOT EXISTS message_templates (
+    id      SERIAL PRIMARY KEY,
+    key     TEXT NOT NULL UNIQUE,
+    channel TEXT NOT NULL CHECK (channel IN ('sms','email')),
+    subject TEXT,
+    body    TEXT NOT NULL
+);
 """
 
 SEED = """
