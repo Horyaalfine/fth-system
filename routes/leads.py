@@ -15,12 +15,14 @@ shape in routes/api.py.
 """
 import os
 import secrets
+from datetime import datetime
 from functools import wraps
 
 from flask import Blueprint, request, jsonify, session
 from psycopg2.extras import RealDictCursor
 
 from models.db import get_conn
+from services.messaging import send_email, send_sms, render_template, first_name
 
 leads_bp = Blueprint('leads', __name__)
 
@@ -67,6 +69,49 @@ def log_action(action, table=None, record_id=None):
         pass
 
 
+def _log_activity(cur, lead_id, atype, body):
+    cur.execute(
+        "INSERT INTO lead_activity (lead_id, type, body) VALUES (%s,%s,%s)",
+        (lead_id, atype, body)
+    )
+
+
+def _send_from_template(lead_id, template_base, *, to_phone, to_email, send_sms_flag,
+                         send_email_flag, context, to_name=None):
+    """template_base e.g. 'lead_auto_reply' or 'booking_confirmation' - looks up
+    '{template_base}_sms' and '{template_base}_email', renders each with context,
+    sends via whichever channel(s) are both consented-to and configured, and
+    logs the outcome (success or failure) to lead_activity. Uses its own
+    short-lived connection, separate from the caller's, so a messaging
+    failure can never roll back the lead/booking row that was already
+    committed."""
+    conn = get_conn(); cur = conn.cursor()
+    try:
+        if send_sms_flag and to_phone:
+            _, body, _ = render_template(cur, f'{template_base}_sms', **context)
+            if body:
+                ok, err = send_sms(to_phone, body)
+                _log_activity(cur, lead_id, 'sms', body if ok else f'SMS failed ({err}): {body}')
+        if send_email_flag and to_email:
+            subject, body, _ = render_template(cur, f'{template_base}_email', **context)
+            if body:
+                ok, err = send_email(to_email, subject or 'Fine Tutors', body, to_name=to_name)
+                _log_activity(cur, lead_id, 'email', body if ok else f'Email failed ({err}): {body}')
+        conn.commit()
+    except Exception as e:
+        # Messaging is best-effort by design: swallow anything unexpected
+        # here rather than let a notification problem surface as a 500 on
+        # what is otherwise a successful lead/booking creation.
+        conn.rollback()
+        try:
+            _log_activity(cur, lead_id, 'system', f'Messaging error: {e}')
+            conn.commit()
+        except Exception:
+            pass
+    finally:
+        cur.close(); conn.close()
+
+
 def require_public_key(f):
     """Guards /api/public/* endpoints hit by the marketing site (no staff session)."""
     @wraps(f)
@@ -101,13 +146,40 @@ def create_public_lead():
           d.get('source', 'website'), d.get('subject_interest'),
           bool(d.get('consent_sms')), bool(d.get('consent_email'))))
     r = row(cur)
-    cur.execute("""
-        INSERT INTO lead_activity (lead_id, type, body) VALUES (%s,'system','Lead created')
-    """, (r['id'],))
+    _log_activity(cur, r['id'], 'system', 'Lead created')
     conn.commit(); cur.close(); conn.close()
-    # TODO: trigger auto-reply SMS/email + staff notification here once
-    # the Twilio/email-sending helper is wired up.
+
+    _send_from_template(
+        r['id'], 'lead_auto_reply',
+        to_phone=r.get('phone'), to_email=r.get('email'),
+        send_sms_flag=r.get('consent_sms'), send_email_flag=r.get('consent_email'),
+        context={'first_name': first_name(r['name'])}, to_name=r['name'],
+    )
+    _notify_staff_new_lead(r)
     return jsonify(r), 201
+
+
+def _notify_staff_new_lead(lead):
+    """Internal notification to the branch's own inbox - not parent-facing,
+    so it bypasses the message_templates table and goes straight through
+    send_email. Best-effort: a missing/unreachable branch email just means
+    no notification goes out, never a failed request."""
+    if not lead.get('branch_id'):
+        return
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT name, email FROM branches WHERE id=%s", (lead['branch_id'],))
+    branch = cur.fetchone()
+    cur.close(); conn.close()
+    if not branch or not branch.get('email'):
+        return
+    body = (
+        f"New enquiry via {lead.get('source') or 'website'}:\n\n"
+        f"Name: {lead['name']}\n"
+        f"Phone: {lead.get('phone') or '-'}\n"
+        f"Email: {lead.get('email') or '-'}\n"
+        f"Subject interest: {lead.get('subject_interest') or '-'}\n"
+    )
+    send_email(branch['email'], f"New enquiry: {lead['name']}", body, sender_name='Fine Tutors Leads')
 
 
 @leads_bp.route('/api/public/booking-slots', methods=['GET'])
@@ -144,24 +216,52 @@ def create_public_booking():
     """, (d['lead_id'], d['branch_id'], d.get('subject'), d['slot_datetime'], secrets.token_urlsafe(24)))
     r = row(cur)
     cur.execute("UPDATE leads SET status='trial_booked' WHERE id=%s", (d['lead_id'],))
-    cur.execute("""
-        INSERT INTO lead_activity (lead_id, type, body) VALUES (%s,'system','Trial booked')
-    """, (d['lead_id'],))
+    _log_activity(cur, d['lead_id'], 'system', 'Trial booked')
+    cur.execute("SELECT * FROM leads WHERE id=%s", (d['lead_id'],))
+    lead = row(cur)
     conn.commit(); cur.close(); conn.close()
-    # TODO: send confirmation SMS/email with the confirm_token link
+
+    base_url = os.environ.get('PUBLIC_BASE_URL', '').rstrip('/')
+    link = f"{base_url}/api/public/bookings/{r['confirm_token']}/confirm" if base_url else '(confirmation link unavailable - PUBLIC_BASE_URL not configured)'
+    slot = _format_slot(r['slot_datetime'])
+    _send_from_template(
+        d['lead_id'], 'booking_confirmation',
+        to_phone=lead.get('phone'), to_email=lead.get('email'),
+        send_sms_flag=lead.get('consent_sms'), send_email_flag=lead.get('consent_email'),
+        context={'first_name': first_name(lead['name']), 'slot': slot, 'link': link},
+        to_name=lead['name'],
+    )
     return jsonify(r), 201
 
 
-@leads_bp.route('/api/public/bookings/<token>/confirm', methods=['POST'])
+def _format_slot(slot_datetime):
+    """slot_datetime may come back as a datetime (real DB) or a string
+    (depending on driver/testing path) - handle both rather than assume."""
+    if isinstance(slot_datetime, str):
+        try:
+            slot_datetime = datetime.fromisoformat(slot_datetime)
+        except ValueError:
+            return slot_datetime
+    return slot_datetime.strftime('%a %d %b, %H:%M')
+
+
+@leads_bp.route('/api/public/bookings/<token>/confirm', methods=['GET', 'POST'])
 def confirm_public_booking(token):
     """No API key here on purpose — this is the one-click link a parent taps
-    from the reminder SMS/email, not a call from the marketing site's backend."""
+    from the confirmation/reminder SMS/email, not a call from the marketing
+    site's backend. GET is supported so the link works as a direct click
+    with no separate confirmation page needed yet (returns bare JSON for
+    now - swapping in a small branded confirmation page is cosmetic polish
+    for later, not a functional gap)."""
     conn = get_conn(); cur = conn.cursor()
     cur.execute("""
         UPDATE trial_bookings SET status='confirmed' WHERE confirm_token=%s AND status='booked'
         RETURNING *
     """, (token,))
-    r = row(cur); conn.commit(); cur.close(); conn.close()
+    r = row(cur)
+    if r:
+        _log_activity(cur, r['lead_id'], 'system', 'Booking confirmed by parent')
+    conn.commit(); cur.close(); conn.close()
     if not r:
         return jsonify({'error': 'Booking not found or already actioned'}), 404
     return jsonify(r)

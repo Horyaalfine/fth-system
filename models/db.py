@@ -870,6 +870,26 @@ def init_db():
             created_at    TIMESTAMP DEFAULT NOW()
         )""",
         "CREATE INDEX IF NOT EXISTS idx_fee_history_student ON student_fee_history(student_id, effective_from DESC)",
+        # ── Lead/trial-booking message templates (editable wording, seeded once) ──
+        """INSERT INTO message_templates (key, channel, subject, body) VALUES
+        ('lead_auto_reply_sms', 'sms', NULL,
+         'Hi {first_name}, thanks for your interest in Fine Tutors! We''ll be in touch shortly to arrange a free trial lesson.'),
+        ('lead_auto_reply_email', 'email', 'Thanks for your interest in Fine Tutors',
+         'Hi {first_name},' || chr(10) || chr(10) ||
+         'Thanks for getting in touch with Fine Tutors. One of our team will contact you shortly to arrange a free trial lesson.' || chr(10) || chr(10) ||
+         'Best wishes,' || chr(10) || 'Fine Tutors'),
+        ('booking_confirmation_sms', 'sms', NULL,
+         'Hi {first_name}, your free trial lesson is booked for {slot}. Please confirm: {link}'),
+        ('booking_confirmation_email', 'email', 'Your Fine Tutors trial lesson is booked',
+         'Hi {first_name},' || chr(10) || chr(10) ||
+         'Your free trial lesson is booked for {slot}.' || chr(10) || chr(10) ||
+         'Please confirm by clicking here: {link}' || chr(10) || chr(10) ||
+         'See you soon,' || chr(10) || 'Fine Tutors'),
+        ('reminder_24h_sms', 'sms', NULL,
+         'Reminder: your Fine Tutors trial lesson is tomorrow at {slot}. Reply to this number if you need to reschedule.'),
+        ('reminder_2h_sms', 'sms', NULL,
+         'Reminder: your Fine Tutors trial lesson is in 2 hours at {slot}.')
+        ON CONFLICT (key) DO NOTHING""",
     ]
     conn2 = get_conn(); cur2 = conn2.cursor()
     for stmt in extra_migrations:
