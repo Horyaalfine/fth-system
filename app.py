@@ -58,8 +58,10 @@ except Exception as e:
 
 from routes.auth import auth_bp
 from routes.api import api_bp
+from routes.leads import leads_bp
 app.register_blueprint(auth_bp)
 app.register_blueprint(api_bp)
+app.register_blueprint(leads_bp)
 
 @app.route('/', defaults={'path': ''})
 @app.route('/<path:path>')
