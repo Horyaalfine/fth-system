@@ -50,7 +50,8 @@ def handle_exception(e):
     traceback.print_exc()
     return jsonify({'error': str(e)}), 500
 
-from models.db import init_db
+from models.db import init_db, release_request_conns
+app.teardown_request(release_request_conns)
 try:
     init_db()
 except Exception as e:
