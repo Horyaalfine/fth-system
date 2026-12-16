@@ -45,8 +45,21 @@ def block_readonly_writes():
 
 import traceback
 
+import psycopg2.errors
+
 @app.errorhandler(Exception)
 def handle_exception(e):
+    # Duplicate record (e.g. an invoice that already exists): a user mistake, not a
+    # server fault - return a clear message instead of a raw database error.
+    if isinstance(e, psycopg2.errors.UniqueViolation):
+        name = getattr(getattr(e, 'diag', None), 'constraint_name', '') or ''
+        if name == 'invoices_student_month_feetype_key':
+            msg = ('An invoice for this student, month and fee type already exists. '
+                   'Edit the existing invoice or choose a different month or fee type.')
+        else:
+            msg = 'This record already exists (duplicate entry), so it was not saved.'
+        print(f"Duplicate entry rejected ({name or 'unknown constraint'}) on {request.path}")
+        return jsonify({'error': msg}), 409
     traceback.print_exc()
     return jsonify({'error': str(e)}), 500
 
